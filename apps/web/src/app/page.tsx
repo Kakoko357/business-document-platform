@@ -17,6 +17,14 @@ type DocumentItem = {
   version: number | null;
   processing_status: string | null;
 };
+type ReviewItem = {
+  id: string;
+  title: string;
+  category: string;
+  security_level: string;
+  owner_id: string;
+  updated_at: string;
+};
 type UploadedDocument = { id: string; title: string };
 
 async function apiRequest(path: string, options: RequestInit = {}, token = "") {
@@ -42,6 +50,18 @@ const securityLabels: Record<string, string> = {
   confidential: "机密",
 };
 
+const adminRoles = new Set(["system_admin", "department_admin"]);
+
+function isAdminRole(role: string) {
+  return adminRoles.has(role);
+}
+
+function formatDate(value: string) {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return value;
+  return date.toLocaleString("zh-CN", { dateStyle: "short", timeStyle: "short" });
+}
+
 export default function HomePage() {
   const [token, setToken] = useState("");
   const [user, setUser] = useState<User | null>(null);
@@ -49,12 +69,16 @@ export default function HomePage() {
   const [password, setPassword] = useState("change-me-now");
   const [query, setQuery] = useState("");
   const [documents, setDocuments] = useState<DocumentItem[]>([]);
+  const [reviews, setReviews] = useState<ReviewItem[]>([]);
   const [file, setFile] = useState<File | null>(null);
   const [title, setTitle] = useState("");
   const [category, setCategory] = useState("综合事务");
   const [securityLevel, setSecurityLevel] = useState("ordinary");
   const [message, setMessage] = useState("");
   const [loading, setLoading] = useState(false);
+  const [reviewLoading, setReviewLoading] = useState(false);
+  const [reviewActionId, setReviewActionId] = useState("");
+  const [rejectReason, setRejectReason] = useState<Record<string, string>>({});
   const [uploading, setUploading] = useState(false);
   const [uploadedDocument, setUploadedDocument] = useState<UploadedDocument | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -64,7 +88,15 @@ export default function HomePage() {
     if (!savedToken) return;
     setToken(savedToken);
     apiRequest("/api/auth/me", {}, savedToken)
-      .then(setUser)
+      .then(async (activeUser) => {
+        setUser(activeUser);
+        try {
+          await loadDocuments(savedToken);
+          if (isAdminRole(activeUser.role)) await loadReviews(savedToken);
+        } catch (error) {
+          setMessage(error instanceof Error ? error.message : "加载资料失败");
+        }
+      })
       .catch(() => {
         window.localStorage.removeItem("platform_token");
         setMessage("登录状态已失效，请重新登录");
@@ -75,6 +107,17 @@ export default function HomePage() {
     if (!activeToken) return;
     const data = await apiRequest(`/api/search?q=${encodeURIComponent(activeQuery)}`, {}, activeToken);
     setDocuments(data.items);
+  }
+
+  async function loadReviews(activeToken = token) {
+    if (!activeToken) return;
+    setReviewLoading(true);
+    try {
+      const data = await apiRequest("/api/reviews", {}, activeToken);
+      setReviews(data);
+    } finally {
+      setReviewLoading(false);
+    }
   }
 
   async function handleLogin(event: FormEvent) {
@@ -91,6 +134,7 @@ export default function HomePage() {
       setUser(data.user);
       window.localStorage.setItem("platform_token", data.access_token);
       await loadDocuments(data.access_token);
+      if (isAdminRole(data.user.role)) await loadReviews(data.access_token);
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "登录失败");
     } finally {
@@ -146,10 +190,53 @@ export default function HomePage() {
       await apiRequest(`/api/reviews/documents/${uploadedDocument.id}/submit`, { method: "POST" }, token);
       setMessage("资料已提交审核，审核通过后会出现在已发布资料中。");
       setUploadedDocument(null);
+      if (user && isAdminRole(user.role)) await loadReviews(token);
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "提交审核失败");
     } finally {
       setUploading(false);
+    }
+  }
+
+  async function handleApprove(documentId: string) {
+    setReviewActionId(documentId);
+    setMessage("");
+    try {
+      await apiRequest(`/api/reviews/documents/${documentId}/approve`, { method: "POST" }, token);
+      setMessage("资料已审核通过，并已发布到资料库。");
+      await Promise.all([loadReviews(token), loadDocuments(token, query)]);
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : "审核通过失败");
+    } finally {
+      setReviewActionId("");
+    }
+  }
+
+  async function handleReject(documentId: string) {
+    const reason = rejectReason[documentId]?.trim() ?? "";
+    if (!reason) {
+      setMessage("请先填写驳回理由");
+      return;
+    }
+    setReviewActionId(documentId);
+    setMessage("");
+    try {
+      await apiRequest(`/api/reviews/documents/${documentId}/reject`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ reason }),
+      }, token);
+      setMessage("资料已驳回，提交人修改后可以再次提交审核。");
+      setRejectReason((current) => {
+        const next = { ...current };
+        delete next[documentId];
+        return next;
+      });
+      await loadReviews(token);
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : "驳回资料失败");
+    } finally {
+      setReviewActionId("");
     }
   }
 
@@ -181,6 +268,7 @@ export default function HomePage() {
     setToken("");
     setUser(null);
     setDocuments([]);
+    setReviews([]);
     setUploadedDocument(null);
   }
 
@@ -203,6 +291,8 @@ export default function HomePage() {
     );
   }
 
+  const isAdmin = isAdminRole(user.role);
+
   return (
     <main className="app-shell">
       <header className="topbar">
@@ -217,6 +307,15 @@ export default function HomePage() {
         <span className="badge">保密等级：{securityLabels[user.security_level] ?? user.security_level}</span>
       </section>
       {message && <p className="notice" role="status">{message}</p>}
+
+      {isAdmin && <section className="panel review-panel">
+        <div className="panel-heading"><div><h2>管理员审核</h2><p className="panel-subtitle">提交人上传的资料会先进入待审核状态，审核通过后才会公开检索。</p></div><span>{reviewLoading ? "加载中…" : `${reviews.length} 条待审核`}</span></div>
+        {reviews.length === 0 ? <p className="muted">当前没有待审核资料。</p> : <div className="review-list">{reviews.map((item) => <article className="review-card" key={item.id}>
+          <div className="review-info"><h3>{item.title}</h3><div className="document-meta"><span>{item.category}</span><span>{securityLabels[item.security_level] ?? item.security_level}</span><span>提交于 {formatDate(item.updated_at)}</span></div></div>
+          <div className="review-actions"><div className="review-buttons"><button type="button" onClick={() => handleApprove(item.id)} disabled={reviewActionId === item.id}>{reviewActionId === item.id ? "处理中…" : "审核通过"}</button><button type="button" className="danger" onClick={() => handleReject(item.id)} disabled={reviewActionId === item.id || !rejectReason[item.id]?.trim()}>驳回</button></div><input value={rejectReason[item.id] ?? ""} onChange={(event) => setRejectReason((current) => ({ ...current, [item.id]: event.target.value }))} placeholder="驳回时填写理由" aria-label={`${item.title}的驳回理由`} /></div>
+        </article>)}</div>}
+      </section>}
+
       <div className="content-grid">
         <section className="panel"><div className="panel-heading"><h2>已发布资料</h2><span>{documents.length} 条</span></div>
           {documents.length === 0 ? <p className="muted">暂无可访问资料。上传后提交审核，审核通过才会出现在这里。</p> : <div className="document-list">{documents.map((item) => <article className="document-card" key={item.id}><div><h3>{item.title}</h3><p>{item.filename}</p></div><div className="document-meta"><span>{item.category}</span><span>{securityLabels[item.security_level] ?? item.security_level}</span><span>V{item.version ?? "-"}</span></div></article>)}</div>}
