@@ -20,6 +20,9 @@ class AcceptInvitationRequest(BaseModel):
     token: str
     password: str
 
+class UpdateProfileRequest(BaseModel):
+    name: str
+
 class InviteRequest(BaseModel):
     email: str
     name: str
@@ -64,6 +67,18 @@ def accept_invitation(payload: AcceptInvitationRequest, db: Session = Depends(ge
 
 @router.get("/me")
 def me(user: User = Depends(get_current_user)):
+    return user_payload(user)
+
+@router.patch("/me")
+def update_me(payload: UpdateProfileRequest, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    name = payload.name.strip()
+    if not name:
+        raise HTTPException(status_code=422, detail="Name is required")
+    if len(name) > 120:
+        raise HTTPException(status_code=422, detail="Name is too long")
+    user.name = name
+    db.commit()
+    db.refresh(user)
     return user_payload(user)
 
 def user_payload(user: User) -> dict:

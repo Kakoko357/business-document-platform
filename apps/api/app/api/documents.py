@@ -1,15 +1,16 @@
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
+from pydantic import BaseModel
 from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 from app.auth.dependencies import get_current_user, require_admin
 from app.config import get_settings
 from app.db import get_db
 from app.extraction import extract_text
-from app.models.access import DocumentAccessDepartment, DocumentAccessProjectGroup, DocumentAccessUser
+from app.models.access import DocumentAccessDepartment, DocumentAccessProjectGroup, DocumentAccessUser, DocumentDownloadApproval
 from app.models.document import Document, DocumentVersion
 from app.models.identity import User
 from app.permissions.service import check_access
@@ -21,7 +22,20 @@ router = APIRouter()
 ALLOWED_EXTENSIONS = {".pdf", ".docx", ".pptx", ".xlsx", ".txt", ".md"}
 
 
-def serialize_document(document: Document, current_version: DocumentVersion | None = None) -> dict:
+def serialize_document(
+    document: Document,
+    current_version: DocumentVersion | None = None,
+    download_approved: bool = False,
+    owner: User | None = None,
+) -> dict:
+    publisher = None
+    if owner is not None:
+        publisher = {
+            "id": owner.id,
+            "name": owner.name,
+            "email": owner.email,
+            "department_names": [department.name for department in owner.departments],
+        }
     return {
         "id": document.id,
         "title": document.title,
@@ -29,13 +43,24 @@ def serialize_document(document: Document, current_version: DocumentVersion | No
         "description": document.description,
         "category": document.category,
         "owner_id": document.owner_id,
+        "publisher": publisher,
         "security_level": document.security_level,
+        "download_approved": download_approved,
         "status": document.status,
         "current_version_id": document.current_version_id,
         "version": current_version.version_number if current_version else None,
         "processing_status": current_version.processing_status if current_version else None,
         "updated_at": document.updated_at,
     }
+
+
+def is_download_approved(document_id: str, db: Session) -> bool:
+    approval = db.get(DocumentDownloadApproval, document_id)
+    return bool(approval and approval.approved)
+
+
+class DownloadApprovalRequest(BaseModel):
+    approved: bool
 
 
 def get_document_or_404(document_id: str, db: Session) -> Document:
@@ -91,7 +116,7 @@ async def upload_document(
     db.flush()
     document.current_version_id = version.id
     requested_department_ids = [item.strip() for item in department_ids.split(",") if item.strip()]
-    if not requested_department_ids and not project_group_ids.strip() and not user_ids.strip():
+    if security_level in {"internal", "confidential"} and not requested_department_ids and not project_group_ids.strip() and not user_ids.strip():
         requested_department_ids = [department.id for department in user.departments]
     for department_id in requested_department_ids:
         db.add(DocumentAccessDepartment(document_id=document.id, department_id=department_id))
@@ -102,7 +127,24 @@ async def upload_document(
     db.add(record_audit_event(db, user.id, "upload", "document", document.id, {"filename": file.filename}))
     db.commit()
     db.refresh(document)
-    return serialize_document(document, version)
+    return serialize_document(document, version, is_download_approved(document.id, db), user)
+
+@router.get("/mine")
+def list_my_documents(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    documents = db.scalars(
+        select(Document)
+        .where(Document.owner_id == user.id)
+        .order_by(Document.updated_at.desc())
+    ).all()
+    return [
+        serialize_document(
+            document,
+            db.get(DocumentVersion, document.current_version_id) if document.current_version_id else None,
+            is_download_approved(document.id, db),
+            user,
+        )
+        for document in documents
+    ]
 
 @router.get("/{document_id}")
 def get_document(document_id: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
@@ -110,7 +152,32 @@ def get_document(document_id: str, user: User = Depends(get_current_user), db: S
     if not check_access(db, user, document, DocumentAction.VIEW):
         raise HTTPException(status_code=404, detail="Document not found")
     version = db.get(DocumentVersion, document.current_version_id) if document.current_version_id else None
-    return serialize_document(document, version)
+    owner = db.get(User, document.owner_id)
+    return serialize_document(document, version, is_download_approved(document.id, db), owner)
+
+@router.post("/{document_id}/download-approval")
+def update_download_approval(
+    document_id: str,
+    payload: DownloadApprovalRequest,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    document = get_document_or_404(document_id, db)
+    if document.owner_id != user.id:
+        raise HTTPException(status_code=403, detail="Only the publisher can change download approval")
+    if document.security_level != "important":
+        raise HTTPException(status_code=400, detail="Only important documents need download approval")
+    approval = db.get(DocumentDownloadApproval, document.id)
+    if approval is None:
+        approval = DocumentDownloadApproval(document_id=document.id)
+        db.add(approval)
+    approval.approved = payload.approved
+    approval.approved_by = user.id if payload.approved else None
+    approval.approved_at = datetime.now(timezone.utc) if payload.approved else None
+    db.add(record_audit_event(db, user.id, "download_approval", "document", document.id, {"approved": payload.approved}))
+    db.commit()
+    return {"document_id": document.id, "download_approved": approval.approved}
+
 
 @router.get("/{document_id}/versions")
 def list_versions(document_id: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):

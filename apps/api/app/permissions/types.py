@@ -34,3 +34,4 @@ class AccessDocument:
     owner_id: str
     security_level: str
     status: str
+    download_approved: bool = False

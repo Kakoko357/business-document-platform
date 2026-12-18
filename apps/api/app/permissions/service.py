@@ -2,6 +2,7 @@ from app.models.identity import User
 from app.permissions.policy import can_access_document
 from app.permissions.types import AccessDocument, AccessUser, DocumentAction
 from app.models.document import Document
+from app.models.access import DocumentDownloadApproval
 from sqlalchemy.orm import Session
 
 def access_user(user: User) -> AccessUser:
@@ -20,7 +21,17 @@ def access_document(db: Session, document: Document) -> AccessDocument:
     departments = {row.department_id for row in db.query(DocumentAccessDepartment).filter_by(document_id=document.id).all()}
     groups = {row.project_group_id for row in db.query(DocumentAccessProjectGroup).filter_by(document_id=document.id).all()}
     users = {row.user_id for row in db.query(DocumentAccessUser).filter_by(document_id=document.id).all()}
-    return AccessDocument(document.organization_id, departments, groups, users, document.owner_id, document.security_level, document.status)
+    approval = db.get(DocumentDownloadApproval, document.id)
+    return AccessDocument(
+        document.organization_id,
+        departments,
+        groups,
+        users,
+        document.owner_id,
+        document.security_level,
+        document.status,
+        bool(approval and approval.approved),
+    )
 
 def check_access(db: Session, user: User, document: Document, action: DocumentAction) -> bool:
     return can_access_document(access_user(user), access_document(db, document), action)

@@ -3,7 +3,7 @@ from pydantic import BaseModel
 from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
-from app.api.documents import serialize_document
+from app.api.documents import is_download_approved, serialize_document
 from app.auth.dependencies import get_current_user
 from app.db import get_db
 from app.models.document import Document, DocumentVersion
@@ -65,5 +65,6 @@ def search_documents(
         if not check_access(db, user, document, DocumentAction.SEARCH):
             continue
         version = db.get(DocumentVersion, document.current_version_id) if document.current_version_id else None
-        items.append(serialize_document(document, version))
+        owner = db.get(User, document.owner_id)
+        items.append(serialize_document(document, version, is_download_approved(document.id, db), owner))
     return {"items": items, "total": len(items)}
