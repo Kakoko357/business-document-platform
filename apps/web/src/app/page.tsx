@@ -25,7 +25,7 @@ type ReviewItem = {
   owner_id: string;
   updated_at: string;
 };
-type UploadedDocument = { id: string; title: string };
+type Section = "submit" | "published";
 
 async function apiRequest(path: string, options: RequestInit = {}, token = "") {
   const headers = new Headers(options.headers);
@@ -67,6 +67,7 @@ export default function HomePage() {
   const [user, setUser] = useState<User | null>(null);
   const [email, setEmail] = useState("admin@example.com");
   const [password, setPassword] = useState("change-me-now");
+  const [activeSection, setActiveSection] = useState<Section>("published");
   const [query, setQuery] = useState("");
   const [documents, setDocuments] = useState<DocumentItem[]>([]);
   const [reviews, setReviews] = useState<ReviewItem[]>([]);
@@ -80,7 +81,7 @@ export default function HomePage() {
   const [reviewActionId, setReviewActionId] = useState("");
   const [rejectReason, setRejectReason] = useState<Record<string, string>>({});
   const [uploading, setUploading] = useState(false);
-  const [uploadedDocument, setUploadedDocument] = useState<UploadedDocument | null>(null);
+  const [downloadingId, setDownloadingId] = useState("");
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -171,30 +172,49 @@ export default function HomePage() {
     setUploading(true);
     try {
       const data = await apiRequest("/api/documents", { method: "POST", body: form }, token);
+      await apiRequest(`/api/reviews/documents/${data.id}/submit`, { method: "POST" }, token);
       setTitle("");
       setFile(null);
       if (fileInputRef.current) fileInputRef.current.value = "";
-      setUploadedDocument({ id: data.id, title: data.title });
-      setMessage("资料上传成功，当前是草稿状态。请提交审核，审核通过后才会出现在检索结果中。");
+      setActiveSection("submit");
+      setMessage(`资料“${data.title}”上传成功，已自动提交审核。审核通过后会出现在已发布资料中。`);
+      if (user && isAdminRole(user.role)) await loadReviews(token);
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : "上传失败");
+      setMessage(error instanceof Error ? error.message : "上传或提交审核失败");
     } finally {
       setUploading(false);
     }
   }
 
-  async function submitUploadedDocument() {
-    if (!uploadedDocument || !token) return;
-    setUploading(true);
+  async function handleDownload(item: DocumentItem) {
+    if (!token) {
+      setMessage("登录状态已失效，请重新登录后再下载");
+      return;
+    }
+    setDownloadingId(item.id);
+    setMessage("");
     try {
-      await apiRequest(`/api/reviews/documents/${uploadedDocument.id}/submit`, { method: "POST" }, token);
-      setMessage("资料已提交审核，审核通过后会出现在已发布资料中。");
-      setUploadedDocument(null);
-      if (user && isAdminRole(user.role)) await loadReviews(token);
+      const response = await fetch(`${API_BASE}/api/documents/${item.id}/download`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!response.ok) {
+        const data = await response.json().catch(() => ({}));
+        throw new Error(data.detail ?? `下载失败（${response.status}）`);
+      }
+      const blob = await response.blob();
+      const url = window.URL.createObjectURL(blob);
+      const link = window.document.createElement("a");
+      link.href = url;
+      link.download = item.filename || item.title;
+      window.document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => window.URL.revokeObjectURL(url), 1000);
+      setMessage(`已开始下载“${item.title}”`);
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : "提交审核失败");
+      setMessage(error instanceof Error ? error.message : "下载失败");
     } finally {
-      setUploading(false);
+      setDownloadingId("");
     }
   }
 
@@ -269,7 +289,6 @@ export default function HomePage() {
     setUser(null);
     setDocuments([]);
     setReviews([]);
-    setUploadedDocument(null);
   }
 
   if (!user) {
@@ -299,38 +318,40 @@ export default function HomePage() {
         <div><p className="eyebrow">内部资料平台</p><h1>业务资料库</h1></div>
         <div className="user-box"><span>{user.name} · {user.role}</span><button type="button" className="secondary" onClick={logout}>退出</button></div>
       </header>
-      <section className="toolbar">
-        <form onSubmit={handleSearch} className="search-form">
+
+      <nav className="section-tabs" aria-label="资料功能">
+        <button type="button" className={activeSection === "submit" ? "section-tab active" : "section-tab"} onClick={() => setActiveSection("submit")}>资料提交</button>
+        <button type="button" className={activeSection === "published" ? "section-tab active" : "section-tab"} onClick={() => setActiveSection("published")}>已发布的资料 <span className="tab-count">{documents.length}</span></button>
+      </nav>
+
+      {message && <p className="notice" role="status">{message}</p>}
+
+      {activeSection === "published" ? <section className="panel published-panel">
+        <div className="panel-heading published-heading"><div><h2>已发布的资料</h2><p className="panel-subtitle">只能看到当前账号所属部门和保密等级允许访问的资料。</p></div><span>{documents.length} 条</span></div>
+        <form onSubmit={handleSearch} className="search-form published-search">
           <input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="搜索标题、说明或文档正文" />
           <button type="submit">检索</button>
         </form>
-        <span className="badge">保密等级：{securityLabels[user.security_level] ?? user.security_level}</span>
-      </section>
-      {message && <p className="notice" role="status">{message}</p>}
+        {documents.length === 0 ? <p className="muted">暂无可访问资料。审核通过的资料会出现在这里。</p> : <div className="document-list">{documents.map((item) => <article className="document-card" key={item.id}><div className="document-main"><h3>{item.title}</h3><p>{item.filename}</p><div className="document-meta"><span>{item.category}</span><span>{securityLabels[item.security_level] ?? item.security_level}</span><span>V{item.version ?? "-"}</span></div></div><button type="button" className="secondary download-button" onClick={() => handleDownload(item)} disabled={downloadingId === item.id}>{downloadingId === item.id ? "下载中…" : "下载"}</button></article>)}</div>}
+      </section> : <div className="submit-section">
+        {isAdmin && <section className="panel review-panel">
+          <div className="panel-heading"><div><h2>管理员审核</h2><p className="panel-subtitle">提交人上传的资料会先进入待审核状态，审核通过后才会公开检索。</p></div><span>{reviewLoading ? "加载中…" : `${reviews.length} 条待审核`}</span></div>
+          {reviews.length === 0 ? <p className="muted">当前没有待审核资料。</p> : <div className="review-list">{reviews.map((item) => <article className="review-card" key={item.id}>
+            <div className="review-info"><h3>{item.title}</h3><div className="document-meta"><span>{item.category}</span><span>{securityLabels[item.security_level] ?? item.security_level}</span><span>提交于 {formatDate(item.updated_at)}</span></div></div>
+            <div className="review-actions"><div className="review-buttons"><button type="button" onClick={() => handleApprove(item.id)} disabled={reviewActionId === item.id}>{reviewActionId === item.id ? "处理中…" : "审核通过"}</button><button type="button" className="danger" onClick={() => handleReject(item.id)} disabled={reviewActionId === item.id || !rejectReason[item.id]?.trim()}>驳回</button></div><input value={rejectReason[item.id] ?? ""} onChange={(event) => setRejectReason((current) => ({ ...current, [item.id]: event.target.value }))} placeholder="驳回时填写理由" aria-label={`${item.title}的驳回理由`} /></div>
+          </article>)}</div>}
+        </section>}
 
-      {isAdmin && <section className="panel review-panel">
-        <div className="panel-heading"><div><h2>管理员审核</h2><p className="panel-subtitle">提交人上传的资料会先进入待审核状态，审核通过后才会公开检索。</p></div><span>{reviewLoading ? "加载中…" : `${reviews.length} 条待审核`}</span></div>
-        {reviews.length === 0 ? <p className="muted">当前没有待审核资料。</p> : <div className="review-list">{reviews.map((item) => <article className="review-card" key={item.id}>
-          <div className="review-info"><h3>{item.title}</h3><div className="document-meta"><span>{item.category}</span><span>{securityLabels[item.security_level] ?? item.security_level}</span><span>提交于 {formatDate(item.updated_at)}</span></div></div>
-          <div className="review-actions"><div className="review-buttons"><button type="button" onClick={() => handleApprove(item.id)} disabled={reviewActionId === item.id}>{reviewActionId === item.id ? "处理中…" : "审核通过"}</button><button type="button" className="danger" onClick={() => handleReject(item.id)} disabled={reviewActionId === item.id || !rejectReason[item.id]?.trim()}>驳回</button></div><input value={rejectReason[item.id] ?? ""} onChange={(event) => setRejectReason((current) => ({ ...current, [item.id]: event.target.value }))} placeholder="驳回时填写理由" aria-label={`${item.title}的驳回理由`} /></div>
-        </article>)}</div>}
-      </section>}
-
-      <div className="content-grid">
-        <section className="panel"><div className="panel-heading"><h2>已发布资料</h2><span>{documents.length} 条</span></div>
-          {documents.length === 0 ? <p className="muted">暂无可访问资料。上传后提交审核，审核通过才会出现在这里。</p> : <div className="document-list">{documents.map((item) => <article className="document-card" key={item.id}><div><h3>{item.title}</h3><p>{item.filename}</p></div><div className="document-meta"><span>{item.category}</span><span>{securityLabels[item.security_level] ?? item.security_level}</span><span>V{item.version ?? "-"}</span></div></article>)}</div>}
-        </section>
-        <section className="panel"><h2>上传资料</h2><p className="muted">默认共享给你的所属部门，资料会先保存为草稿。</p>
+        <section className="panel upload-panel"><h2>资料提交</h2><p className="muted">选择文件并点击上传后，系统会自动提交审核，不需要再次点击提交审核按钮。</p>
           <form onSubmit={handleUpload} className="stack">
             <label>资料标题<input value={title} onChange={(event) => setTitle(event.target.value)} placeholder="例如：采购审批流程" /></label>
             <label>业务分类<input value={category} onChange={(event) => setCategory(event.target.value)} /></label>
             <label>保密等级<select value={securityLevel} onChange={(event) => setSecurityLevel(event.target.value)}>{Object.entries(securityLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>
             <label>文件<input ref={fileInputRef} type="file" accept=".pdf,.docx,.pptx,.xlsx,.txt,.md" onChange={handleFileChange} />{file && <span className="file-name">已选择：{file.name}</span>}</label>
-            <button type="submit" disabled={uploading}>{uploading ? "处理中…" : "上传资料"}</button>
+            <button type="submit" disabled={uploading}>{uploading ? "上传并提交中…" : "上传并提交审核"}</button>
           </form>
-          {uploadedDocument && <div className="upload-next-step"><p>“{uploadedDocument.title}”已保存为草稿。</p><button type="button" onClick={submitUploadedDocument} disabled={uploading}>提交审核</button></div>}
         </section>
-      </div>
+      </div>}
     </main>
   );
 }

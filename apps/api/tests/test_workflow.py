@@ -25,6 +25,9 @@ def test_publish_and_search(client):
     search = client.get("/api/search", params={"q": "采购"}, headers=member_headers)
     assert search.status_code == 200
     assert search.json()["total"] == 1
+    download = client.get(f"/api/documents/{document_id}/download", headers=member_headers)
+    assert download.status_code == 200
+    assert download.content == "采购审批流程".encode("utf-8")
 
 
 def test_other_department_cannot_search_document(client):
