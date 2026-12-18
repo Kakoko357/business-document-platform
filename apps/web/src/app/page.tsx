@@ -1,8 +1,10 @@
 "use client";
 
-import { ChangeEvent, FormEvent, useEffect, useState } from "react";
+import { ChangeEvent, FormEvent, useEffect, useRef, useState } from "react";
 
 const API_BASE = process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:8000";
+const MAX_FILE_SIZE = 50 * 1024 * 1024;
+const ALLOWED_EXTENSIONS = [".pdf", ".docx", ".pptx", ".xlsx", ".txt", ".md"];
 
 type User = { name: string; email: string; role: string; security_level: string };
 type DocumentItem = {
@@ -15,13 +17,21 @@ type DocumentItem = {
   version: number | null;
   processing_status: string | null;
 };
+type UploadedDocument = { id: string; title: string };
 
 async function apiRequest(path: string, options: RequestInit = {}, token = "") {
   const headers = new Headers(options.headers);
   if (token) headers.set("Authorization", `Bearer ${token}`);
-  const response = await fetch(`${API_BASE}${path}`, { ...options, headers });
+
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE}${path}`, { ...options, headers });
+  } catch {
+    throw new Error("无法连接后端服务，请确认 8000 端口已经启动");
+  }
+
   const data = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(data.detail ?? "请求失败");
+  if (!response.ok) throw new Error(data.detail ?? `请求失败（${response.status}）`);
   return data;
 }
 
@@ -45,12 +55,20 @@ export default function HomePage() {
   const [securityLevel, setSecurityLevel] = useState("ordinary");
   const [message, setMessage] = useState("");
   const [loading, setLoading] = useState(false);
+  const [uploading, setUploading] = useState(false);
+  const [uploadedDocument, setUploadedDocument] = useState<UploadedDocument | null>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     const savedToken = window.localStorage.getItem("platform_token");
     if (!savedToken) return;
     setToken(savedToken);
-    apiRequest("/api/auth/me", {}, savedToken).then(setUser).catch(() => window.localStorage.removeItem("platform_token"));
+    apiRequest("/api/auth/me", {}, savedToken)
+      .then(setUser)
+      .catch(() => {
+        window.localStorage.removeItem("platform_token");
+        setMessage("登录状态已失效，请重新登录");
+      });
   }, []);
 
   async function loadDocuments(activeToken = token, activeQuery = query) {
@@ -91,28 +109,71 @@ export default function HomePage() {
 
   async function handleUpload(event: FormEvent) {
     event.preventDefault();
+    setMessage("");
+    if (!token) {
+      setMessage("登录状态已失效，请重新登录后再上传");
+      return;
+    }
     if (!file || !title.trim()) {
       setMessage("请填写资料标题并选择文件");
       return;
     }
+
     const form = new FormData();
     form.append("title", title.trim());
-    form.append("category", category);
+    form.append("category", category.trim() || "综合事务");
     form.append("security_level", securityLevel);
     form.append("file", file);
+    setUploading(true);
     try {
-      await apiRequest("/api/documents", { method: "POST", body: form }, token);
+      const data = await apiRequest("/api/documents", { method: "POST", body: form }, token);
       setTitle("");
       setFile(null);
-      setMessage("资料已上传，等待审核后可被检索");
-      await loadDocuments();
+      if (fileInputRef.current) fileInputRef.current.value = "";
+      setUploadedDocument({ id: data.id, title: data.title });
+      setMessage("资料上传成功，当前是草稿状态。请提交审核，审核通过后才会出现在检索结果中。");
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "上传失败");
+    } finally {
+      setUploading(false);
+    }
+  }
+
+  async function submitUploadedDocument() {
+    if (!uploadedDocument || !token) return;
+    setUploading(true);
+    try {
+      await apiRequest(`/api/reviews/documents/${uploadedDocument.id}/submit`, { method: "POST" }, token);
+      setMessage("资料已提交审核，审核通过后会出现在已发布资料中。");
+      setUploadedDocument(null);
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : "提交审核失败");
+    } finally {
+      setUploading(false);
     }
   }
 
   function handleFileChange(event: ChangeEvent<HTMLInputElement>) {
-    setFile(event.target.files?.[0] ?? null);
+    const selectedFile = event.target.files?.[0] ?? null;
+    if (!selectedFile) {
+      setFile(null);
+      return;
+    }
+    const extension = selectedFile.name.slice(selectedFile.name.lastIndexOf(".")).toLowerCase();
+    if (!ALLOWED_EXTENSIONS.includes(extension)) {
+      setFile(null);
+      event.target.value = "";
+      setMessage("暂不支持这种文件类型，请选择 PDF、DOCX、PPTX、XLSX、TXT 或 Markdown 文件");
+      return;
+    }
+    if (selectedFile.size > MAX_FILE_SIZE) {
+      setFile(null);
+      event.target.value = "";
+      setMessage("文件大小不能超过 50 MB");
+      return;
+    }
+    setFile(selectedFile);
+    setMessage("");
   }
 
   function logout() {
@@ -120,6 +181,7 @@ export default function HomePage() {
     setToken("");
     setUser(null);
     setDocuments([]);
+    setUploadedDocument(null);
   }
 
   if (!user) {
@@ -132,9 +194,9 @@ export default function HomePage() {
           <form onSubmit={handleLogin} className="stack">
             <label>邮箱<input value={email} onChange={(event) => setEmail(event.target.value)} type="email" /></label>
             <label>密码<input value={password} onChange={(event) => setPassword(event.target.value)} type="password" /></label>
-            <button disabled={loading}>{loading ? "登录中…" : "登录"}</button>
+            <button type="submit" disabled={loading}>{loading ? "登录中…" : "登录"}</button>
           </form>
-          {message && <p className="notice error">{message}</p>}
+          {message && <p className="notice error" role="alert">{message}</p>}
           <p className="hint">首次部署请先运行 scripts/seed_demo_data.py 创建示例管理员。</p>
         </section>
       </main>
@@ -145,22 +207,29 @@ export default function HomePage() {
     <main className="app-shell">
       <header className="topbar">
         <div><p className="eyebrow">内部资料平台</p><h1>业务资料库</h1></div>
-        <div className="user-box"><span>{user.name} · {user.role}</span><button className="secondary" onClick={logout}>退出</button></div>
+        <div className="user-box"><span>{user.name} · {user.role}</span><button type="button" className="secondary" onClick={logout}>退出</button></div>
       </header>
       <section className="toolbar">
         <form onSubmit={handleSearch} className="search-form">
           <input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="搜索标题、说明或文档正文" />
-          <button>检索</button>
+          <button type="submit">检索</button>
         </form>
         <span className="badge">保密等级：{securityLabels[user.security_level] ?? user.security_level}</span>
       </section>
-      {message && <p className="notice">{message}</p>}
+      {message && <p className="notice" role="status">{message}</p>}
       <div className="content-grid">
         <section className="panel"><div className="panel-heading"><h2>已发布资料</h2><span>{documents.length} 条</span></div>
           {documents.length === 0 ? <p className="muted">暂无可访问资料。上传后提交审核，审核通过才会出现在这里。</p> : <div className="document-list">{documents.map((item) => <article className="document-card" key={item.id}><div><h3>{item.title}</h3><p>{item.filename}</p></div><div className="document-meta"><span>{item.category}</span><span>{securityLabels[item.security_level] ?? item.security_level}</span><span>V{item.version ?? "-"}</span></div></article>)}</div>}
         </section>
-        <section className="panel"><h2>上传资料</h2><p className="muted">默认共享给你的所属部门，管理员可进一步调整范围。</p>
-          <form onSubmit={handleUpload} className="stack"><label>资料标题<input value={title} onChange={(event) => setTitle(event.target.value)} placeholder="例如：采购审批流程" /></label><label>业务分类<input value={category} onChange={(event) => setCategory(event.target.value)} /></label><label>保密等级<select value={securityLevel} onChange={(event) => setSecurityLevel(event.target.value)}>{Object.entries(securityLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label><label>文件<input type="file" accept=".pdf,.docx,.pptx,.xlsx,.txt,.md" onChange={handleFileChange} /></label><button>上传资料</button></form>
+        <section className="panel"><h2>上传资料</h2><p className="muted">默认共享给你的所属部门，资料会先保存为草稿。</p>
+          <form onSubmit={handleUpload} className="stack">
+            <label>资料标题<input value={title} onChange={(event) => setTitle(event.target.value)} placeholder="例如：采购审批流程" /></label>
+            <label>业务分类<input value={category} onChange={(event) => setCategory(event.target.value)} /></label>
+            <label>保密等级<select value={securityLevel} onChange={(event) => setSecurityLevel(event.target.value)}>{Object.entries(securityLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>
+            <label>文件<input ref={fileInputRef} type="file" accept=".pdf,.docx,.pptx,.xlsx,.txt,.md" onChange={handleFileChange} />{file && <span className="file-name">已选择：{file.name}</span>}</label>
+            <button type="submit" disabled={uploading}>{uploading ? "处理中…" : "上传资料"}</button>
+          </form>
+          {uploadedDocument && <div className="upload-next-step"><p>“{uploadedDocument.title}”已保存为草稿。</p><button type="button" onClick={submitUploadedDocument} disabled={uploading}>提交审核</button></div>}
         </section>
       </div>
     </main>
